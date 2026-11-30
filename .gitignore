@@ -1,0 +1,26 @@
+# >>> COMPILE & RUNTIME ARTIFACTS GUARDRAILS >>>
+*.class
+**/bin/main/
+**/bin/test/
+**/bin/default/
+build/
+**/build/
+target/
+**/target/
+.gradle/
+**/.gradle/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+node_modules/
+.DS_Store
+auditor-report.json
+gitleaks-report.json
+.env
+.env.*
+!.env.example
+# <<< COMPILE & RUNTIME ARTIFACTS GUARDRAILS <<<
+plannerd
