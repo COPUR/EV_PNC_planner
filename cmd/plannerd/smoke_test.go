@@ -2,11 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/COPUR/EV_PNC_planner/internal/dag"
 	"github.com/COPUR/EV_PNC_planner/internal/trip"
@@ -245,5 +250,202 @@ func TestResolveListenAddr(t *testing.T) {
 		if _, err := resolveListenAddr(bad); err == nil {
 			t.Fatalf("expected error for invalid PORT %q", bad)
 		}
+	}
+}
+
+func TestSanitizeTripID(t *testing.T) {
+	id, err := sanitizeTripID("   ")
+	if err != nil || id != "trip-anonymous" {
+		t.Fatalf("blank trip_id = (%q, %v), want (trip-anonymous, nil)", id, err)
+	}
+	id, err = sanitizeTripID("  trip-42  ")
+	if err != nil || id != "trip-42" {
+		t.Fatalf("trimmed trip_id = (%q, %v), want (trip-42, nil)", id, err)
+	}
+	if _, err := sanitizeTripID(strings.Repeat("x", maxTripIDLen+1)); err == nil {
+		t.Fatalf("expected error for trip_id exceeding max length")
+	}
+	for _, bad := range []string{"bad\nid", "bad\x7fid", "bad\u0085id"} {
+		if _, err := sanitizeTripID(bad); err == nil {
+			t.Fatalf("expected error for control char trip_id %q", bad)
+		}
+	}
+}
+
+func TestNewHandlerWithNilOutbox(t *testing.T) {
+	handler := newHandler(nil)
+	body := `{"total_km":100,"vehicle":{"battery_kwh":80,"consumption_kwh_per_km":0.2,"initial_soc_pct":80,"reserve_soc_pct":15,"max_charge_soc_pct":85,"cruise_speed_kmh":100}}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/plan", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/plan with nil outbox status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	var resp PlanResponse
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.TripID != "trip-anonymous" {
+		t.Fatalf("trip_id = %q, want trip-anonymous", resp.TripID)
+	}
+}
+
+func TestWriteJSONMarshalFailure(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeJSON(rec, http.StatusOK, map[string]any{"bad": make(chan int)})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if !strings.Contains(rec.Body.String(), "internal server error") {
+		t.Fatalf("unexpected body: %s", rec.Body.String())
+	}
+}
+
+type failingResponseWriter struct {
+	header http.Header
+	code   int
+}
+
+func (f *failingResponseWriter) Header() http.Header  { return f.header }
+func (f *failingResponseWriter) WriteHeader(code int) { f.code = code }
+func (f *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("simulated write failure")
+}
+
+func TestWriteJSONHandlesWriteError(t *testing.T) {
+	fw := &failingResponseWriter{header: make(http.Header)}
+	writeJSON(fw, http.StatusOK, map[string]string{"status": "ok"})
+	if fw.code != http.StatusOK {
+		t.Fatalf("status code = %d, want %d", fw.code, http.StatusOK)
+	}
+}
+
+type pipeAddr string
+
+func (a pipeAddr) Network() string { return "pipe" }
+func (a pipeAddr) String() string  { return string(a) }
+
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr("plannerd-pipe") }
+
+func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	server, client := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		server.Close()
+		client.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		server.Close()
+		client.Close()
+		return nil, ctx.Err()
+	}
+}
+
+func TestSmokeLiveHTTPServerLifecycle(t *testing.T) {
+	ln := newPipeListener()
+	outbox := trip.NewOutbox(10)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, ln, outbox)
+	}()
+
+	transport := &http.Transport{DialContext: ln.DialContext}
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	defer client.CloseIdleConnections()
+
+	resp, err := client.Get("http://plannerd.local/healthz")
+	if err != nil {
+		t.Fatalf("GET /healthz failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /healthz status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+
+	readyResp, err := client.Get("http://plannerd.local/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz failed: %v", err)
+	}
+	readyResp.Body.Close()
+	if readyResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /readyz status = %d, want %d", readyResp.StatusCode, http.StatusOK)
+	}
+
+	planBody := `{"trip_id":"trip-live-1","total_km":100,"vehicle":{"battery_kwh":80,"consumption_kwh_per_km":0.2,"initial_soc_pct":80,"reserve_soc_pct":15,"max_charge_soc_pct":85,"cruise_speed_kmh":100}}`
+	postResp, err := client.Post("http://plannerd.local/v1/plan", "application/json", strings.NewReader(planBody))
+	if err != nil {
+		t.Fatalf("POST /v1/plan failed: %v", err)
+	}
+	defer postResp.Body.Close()
+	if postResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/plan status = %d, want %d", postResp.StatusCode, http.StatusOK)
+	}
+	if got := len(outbox.Snapshot()); got != 1 {
+		t.Fatalf("outbox events = %d, want 1", got)
+	}
+
+	client.CloseIdleConnections()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve returned error on graceful shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for graceful shutdown")
+	}
+}
+
+type errListener struct {
+	err error
+}
+
+func (l errListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l errListener) Close() error              { return nil }
+func (l errListener) Addr() net.Addr            { return pipeAddr("err-pipe") }
+
+func TestServePropagatesListenerError(t *testing.T) {
+	want := errors.New("accept failed")
+	err := serve(context.Background(), errListener{err: want}, nil)
+	if !errors.Is(err, want) {
+		t.Fatalf("serve error = %v, want %v", err, want)
+	}
+}
+
+func TestRunRejectsInvalidPort(t *testing.T) {
+	if err := run(context.Background(), "not-a-port", nil); err == nil {
+		t.Fatalf("expected error for invalid PORT")
 	}
 }

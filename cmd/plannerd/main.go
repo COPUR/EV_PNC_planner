@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/COPUR/EV_PNC_planner/internal/dag"
 	"github.com/COPUR/EV_PNC_planner/internal/trip"
@@ -53,7 +55,7 @@ func sanitizeTripID(raw string) (string, error) {
 		return "", errors.New("invalid trip_id")
 	}
 	for _, r := range id {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return "", errors.New("invalid trip_id")
 		}
 	}
@@ -100,6 +102,11 @@ func newHandler(outbox *trip.Outbox) http.Handler {
 			return
 		}
 		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "request payload too large"})
+				return
+			}
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid request payload"})
 			return
 		}
@@ -154,14 +161,8 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	}
 }
 
-func main() {
-	addr, err := resolveListenAddr(os.Getenv("PORT"))
-	if err != nil {
-		log.Fatalf("plannerd configuration error: %v", err)
-	}
-
-	outbox := &trip.Outbox{}
-	srv := &http.Server{
+func newServer(addr string, outbox *trip.Outbox) *http.Server {
+	return &http.Server{
 		Addr:              addr,
 		Handler:           newHandler(outbox),
 		ReadHeaderTimeout: 5 * time.Second,
@@ -169,14 +170,14 @@ func main() {
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
+func serve(ctx context.Context, ln net.Listener, outbox *trip.Outbox) error {
+	srv := newServer(ln.Addr().String(), outbox)
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("plannerd listening on %s", srv.Addr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("plannerd listening on %s", ln.Addr().String())
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)
@@ -184,14 +185,36 @@ func main() {
 
 	select {
 	case err := <-errCh:
-		if err != nil {
-			log.Fatalf("plannerd failed: %v", err)
-		}
+		return err
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("plannerd shutdown error: %v", err)
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		serveErr := <-errCh
+		if shutdownErr != nil {
+			return shutdownErr
 		}
+		return serveErr
+	}
+}
+
+func run(ctx context.Context, portEnv string, outbox *trip.Outbox) error {
+	addr, err := resolveListenAddr(portEnv)
+	if err != nil {
+		return fmt.Errorf("plannerd configuration error: %w", err)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return serve(ctx, ln, outbox)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, os.Getenv("PORT"), &trip.Outbox{}); err != nil {
+		log.Fatalf("plannerd failed: %v", err)
 	}
 }

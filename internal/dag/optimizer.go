@@ -67,7 +67,8 @@ func OptimizeCorridor(totalKm float64, sites []Site, v Vehicle) (PlanResult, err
 	}
 	if v.MaxChargeSoC == 0 {
 		v.MaxChargeSoC = 90
-	} else if v.MaxChargeSoC <= v.ReserveSoC {
+	}
+	if v.MaxChargeSoC <= v.ReserveSoC {
 		return PlanResult{}, ErrInvalidInput
 	}
 	for i, s := range sites {

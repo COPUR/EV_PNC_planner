@@ -116,6 +116,12 @@ func TestOptimizeCorridorRejectsInvalidInputsWithoutPanic(t *testing.T) {
 			vehicle: Vehicle{BatteryKWh: 80, ConsumptionKWh: 0.20, InitialSoC: 80, ReserveSoC: 50, MaxChargeSoC: 50, CruiseSpeedKmh: 100},
 		},
 		{
+			name:    "default max charge SoC not above reserve",
+			totalKm: 200,
+			sites:   validSites,
+			vehicle: Vehicle{BatteryKWh: 80, ConsumptionKWh: 0.20, InitialSoC: 95, ReserveSoC: 90, MaxChargeSoC: 0, CruiseSpeedKmh: 100},
+		},
+		{
 			name:    "NaN totalKm",
 			totalKm: math.NaN(),
 			sites:   validSites,
@@ -196,5 +202,27 @@ func TestOptimizeCorridorZeroStopsWhenDirectlyReachable(t *testing.T) {
 	}
 	if got.TotalMinutes != 60 || got.DriveMinutes != 60 {
 		t.Fatalf("expected 60/60 minutes, got %.2f/%.2f", got.TotalMinutes, got.DriveMinutes)
+	}
+}
+
+func TestOptimizeCorridorDefaultsMaxChargeAndSkipsZeroPowerSites(t *testing.T) {
+	v := Vehicle{
+		BatteryKWh:     80,
+		ConsumptionKWh: 0.20,
+		InitialSoC:     80,
+		ReserveSoC:     15,
+		MaxChargeSoC:   0, // defaults to 90%
+		CruiseSpeedKmh: 100,
+	}
+	sites := []Site{
+		{ID: "OFFLINE-1", Km: 150, PowerKW: 0, ExpectedQueue: 0},
+		{ID: "FAST-2", Km: 220, PowerKW: 240, ExpectedQueue: 2},
+	}
+	got, err := OptimizeCorridor(450, sites, v)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got.Stops) != 1 || got.Stops[0].SiteID != "FAST-2" {
+		t.Fatalf("expected single stop at FAST-2 skipping 0 kW site, got %+v", got.Stops)
 	}
 }
