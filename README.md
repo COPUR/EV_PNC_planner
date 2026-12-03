@@ -19,9 +19,9 @@ flowchart LR
 
 ## Capabilities & Endpoints
 
-- **Layered-DAG Optimizer (`internal/dag`)**: Corridor stop & leave-SoC optimization (`ADR-0015`), verified against a brute-force oracle test (`optimizer_test.go`).
-- **HTTP Service (`cmd/plannerd`)**: `POST /v1/plan`, `GET /healthz`, `GET /readyz`.
-- **Transactional Outbox (`internal/trip`)**: Emits `ev.trip.trip-state-changed.v1` and `ev.trip.arrival-observed.v1` (`ADR-0010`, `ADR-0011`).
+- **Layered-DAG Optimizer (`internal/dag`)**: Corridor stop & leave-SoC optimization (`ADR-0015`), verified against a brute-force oracle test (`optimizer_test.go`) with strict numeric/SoC bounds validation.
+- **HTTP Service (`cmd/plannerd`)**: `POST /v1/plan` (1 MiB body limit, max 256 sorted candidate sites), `GET /healthz`, `GET /readyz`.
+- **In-Memory CloudEvents Outbox (`internal/trip`)**: Bounded, thread-safe walking-skeleton outbox emitting `ev.trip.trip-state-changed.v1` and `ev.trip.arrival-observed.v1` (`ADR-0010`, `ADR-0011`; persistent Kafka/DB integration tracked in `BACKLOG.md`).
 - **Runtime**: Go (`go.mod` `1.24` / zero external module dependencies, `GOPROXY=off`, non-root `Dockerfile` `uid 10001`).
 
 ## How to Run

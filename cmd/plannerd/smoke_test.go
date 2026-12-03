@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/COPUR/EV_PNC_planner/internal/dag"
@@ -30,6 +31,9 @@ func TestSmokeEndToEndPlanLifecycle(t *testing.T) {
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want %d", tc.path, rec.Code, http.StatusOK)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("GET %s X-Content-Type-Options = %q, want nosniff", tc.path, got)
 		}
 		var body map[string]string
 		if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
@@ -144,7 +148,102 @@ func TestSmokePlanErrorResponses(t *testing.T) {
 		t.Fatalf("malformed status = %d, want %d", badRec.Code, http.StatusBadRequest)
 	}
 
+	// 3) Trailing JSON garbage -> 400 Bad Request
+	trailingBody := string(raw) + `{"extra":true}`
+	trailingReq := httptest.NewRequest(http.MethodPost, "/v1/plan", strings.NewReader(trailingBody))
+	trailingRec := httptest.NewRecorder()
+	handler.ServeHTTP(trailingRec, trailingReq)
+	if trailingRec.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status = %d, want %d", trailingRec.Code, http.StatusBadRequest)
+	}
+
+	// 4) Out-of-range SoC -> 400 Bad Request (must not panic)
+	invalidSoCReq := PlanRequest{
+		TripID:  "trip-bad-soc",
+		TotalKm: 200,
+		Vehicle: dag.Vehicle{
+			BatteryKWh:     80,
+			ConsumptionKWh: 0.20,
+			InitialSoC:     150,
+			ReserveSoC:     -10,
+			MaxChargeSoC:   85,
+			CruiseSpeedKmh: 100,
+		},
+	}
+	invalidSoCRaw, err := json.Marshal(invalidSoCReq)
+	if err != nil {
+		t.Fatalf("marshal invalid SoC request: %v", err)
+	}
+	socReq := httptest.NewRequest(http.MethodPost, "/v1/plan", bytes.NewReader(invalidSoCRaw))
+	socRec := httptest.NewRecorder()
+	handler.ServeHTTP(socRec, socReq)
+	if socRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid SoC status = %d, want %d", socRec.Code, http.StatusBadRequest)
+	}
+
+	// 5) Too many candidate sites -> 400 Bad Request
+	manySites := make([]dag.Site, maxPlanSites+1)
+	for i := range manySites {
+		manySites[i] = dag.Site{ID: "S", Km: float64(i), PowerKW: 150}
+	}
+	manyReqPayload := PlanRequest{
+		TripID:  "trip-too-many-sites",
+		TotalKm: 1000,
+		Sites:   manySites,
+		Vehicle: dag.Vehicle{
+			BatteryKWh:     80,
+			ConsumptionKWh: 0.20,
+			InitialSoC:     80,
+			ReserveSoC:     15,
+			MaxChargeSoC:   85,
+			CruiseSpeedKmh: 100,
+		},
+	}
+	manyRaw, err := json.Marshal(manyReqPayload)
+	if err != nil {
+		t.Fatalf("marshal many sites request: %v", err)
+	}
+	manyReq := httptest.NewRequest(http.MethodPost, "/v1/plan", bytes.NewReader(manyRaw))
+	manyRec := httptest.NewRecorder()
+	handler.ServeHTTP(manyRec, manyReq)
+	if manyRec.Code != http.StatusBadRequest {
+		t.Fatalf("too many sites status = %d, want %d", manyRec.Code, http.StatusBadRequest)
+	}
+
+	// 6) Oversized payload -> 413 Request Entity Too Large
+	oversized := `{"trip_id":"` + strings.Repeat("a", maxPlanBodyBytes+64) + `"}`
+	largeReq := httptest.NewRequest(http.MethodPost, "/v1/plan", strings.NewReader(oversized))
+	largeRec := httptest.NewRecorder()
+	handler.ServeHTTP(largeRec, largeReq)
+	if largeRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized status = %d, want %d", largeRec.Code, http.StatusRequestEntityTooLarge)
+	}
+
+	// 7) Control character in trip_id -> 400 Bad Request
+	ctrlReq := httptest.NewRequest(http.MethodPost, "/v1/plan", strings.NewReader(`{"trip_id":"bad\nid","total_km":100,"vehicle":{"battery_kwh":80,"consumption_kwh_per_km":0.2,"initial_soc_pct":80,"reserve_soc_pct":15,"max_charge_soc_pct":85,"cruise_speed_kmh":100}}`))
+	ctrlRec := httptest.NewRecorder()
+	handler.ServeHTTP(ctrlRec, ctrlReq)
+	if ctrlRec.Code != http.StatusBadRequest {
+		t.Fatalf("control char trip_id status = %d, want %d", ctrlRec.Code, http.StatusBadRequest)
+	}
+
 	if got := len(outbox.Snapshot()); got != 0 {
 		t.Fatalf("expected 0 outbox events after failed requests, got %d", got)
+	}
+}
+
+func TestResolveListenAddr(t *testing.T) {
+	addr, err := resolveListenAddr("")
+	if err != nil || addr != ":8080" {
+		t.Fatalf("default addr = (%q, %v), want (:8080, nil)", addr, err)
+	}
+	addr, err = resolveListenAddr("9090")
+	if err != nil || addr != ":9090" {
+		t.Fatalf("custom addr = (%q, %v), want (:9090, nil)", addr, err)
+	}
+	for _, bad := range []string{"0", "65536", "-1", "abc", "0.0.0.0:8080"} {
+		if _, err := resolveListenAddr(bad); err == nil {
+			t.Fatalf("expected error for invalid PORT %q", bad)
+		}
 	}
 }
