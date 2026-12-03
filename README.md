@@ -12,6 +12,9 @@ Go corridor route & charging stop optimizer implementing the layered-DAG dynamic
 ## Verification
 ```bash
 GOPROXY=off go vet ./... && GOPROXY=off go test -race -v ./...
+GOPROXY=off go test -run='^$' -bench=BenchmarkReplan500kmFiveFamilies -benchmem -count=3 ./internal/dag
 ```
+
+See [docs/benchmarks/replan-500km-x10.md](docs/benchmarks/replan-500km-x10.md) for the 5-family 500 km re-plan benchmark methodology and measured `p50`/`p95`/`p99` baseline (`PLN-03` / `X-10`).
 
 Apache-2.0.
