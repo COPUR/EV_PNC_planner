@@ -25,12 +25,12 @@ type Vehicle struct {
 
 // StopPlan is a single charging stop chosen by the optimizer.
 type StopPlan struct {
-	SiteID         string  `json:"site_id"`
-	Km             float64 `json:"km"`
-	ArriveSoC      int     `json:"arrive_soc_pct"`
-	DepartSoC      int     `json:"depart_soc_pct"`
-	ChargeMinutes  float64 `json:"charge_minutes"`
-	QueueMinutes   float64 `json:"queue_minutes"`
+	SiteID        string  `json:"site_id"`
+	Km            float64 `json:"km"`
+	ArriveSoC     int     `json:"arrive_soc_pct"`
+	DepartSoC     int     `json:"depart_soc_pct"`
+	ChargeMinutes float64 `json:"charge_minutes"`
+	QueueMinutes  float64 `json:"queue_minutes"`
 }
 
 // PlanResult is the optimal charging plan for a corridor route.
@@ -40,16 +40,44 @@ type PlanResult struct {
 	Stops        []StopPlan `json:"stops"`
 }
 
-var ErrInfeasibleRoute = errors.New("infeasible route with given battery and reserve constraints")
+var (
+	ErrInfeasibleRoute = errors.New("infeasible route with given battery and reserve constraints")
+	ErrInvalidInput    = errors.New("invalid route or vehicle parameters")
+)
+
+func isFinitePositive(x float64) bool {
+	return !math.IsNaN(x) && !math.IsInf(x, 0) && x > 0
+}
+
+func isFiniteNonNegative(x float64) bool {
+	return !math.IsNaN(x) && !math.IsInf(x, 0) && x >= 0
+}
 
 // OptimizeCorridor solves the layered-DAG DP (ADR-0015) over (siteIndex, socPct)
 // minimizing total drive + queue + charge time with strict reserve SoC enforcement.
 func OptimizeCorridor(totalKm float64, sites []Site, v Vehicle) (PlanResult, error) {
-	if totalKm <= 0 || v.BatteryKWh <= 0 || v.ConsumptionKWh <= 0 || v.CruiseSpeedKmh <= 0 {
-		return PlanResult{}, errors.New("invalid route or vehicle parameters")
+	if !isFinitePositive(totalKm) || !isFinitePositive(v.BatteryKWh) || !isFinitePositive(v.ConsumptionKWh) || !isFinitePositive(v.CruiseSpeedKmh) {
+		return PlanResult{}, ErrInvalidInput
 	}
-	if v.MaxChargeSoC <= v.ReserveSoC || v.MaxChargeSoC > 100 {
+	if v.InitialSoC < 0 || v.InitialSoC > 100 || v.ReserveSoC < 0 || v.ReserveSoC > 100 {
+		return PlanResult{}, ErrInvalidInput
+	}
+	if v.MaxChargeSoC < 0 || v.MaxChargeSoC > 100 {
+		return PlanResult{}, ErrInvalidInput
+	}
+	if v.MaxChargeSoC == 0 {
 		v.MaxChargeSoC = 90
+	}
+	if v.MaxChargeSoC <= v.ReserveSoC {
+		return PlanResult{}, ErrInvalidInput
+	}
+	for i, s := range sites {
+		if !isFiniteNonNegative(s.Km) || s.Km > totalKm || !isFiniteNonNegative(s.PowerKW) || !isFiniteNonNegative(s.ExpectedQueue) {
+			return PlanResult{}, ErrInvalidInput
+		}
+		if i > 0 && s.Km < sites[i-1].Km {
+			return PlanResult{}, ErrInvalidInput
+		}
 	}
 	// Nodes: 0 = origin (km=0), 1..n = sites, n+1 = destination (km=totalKm)
 	n := len(sites)
@@ -86,6 +114,9 @@ func OptimizeCorridor(totalKm float64, sites []Site, v Vehicle) (PlanResult, err
 	socDrop := func(distKm float64) int {
 		kwh := distKm * v.ConsumptionKWh
 		pct := (kwh / v.BatteryKWh) * 100.0
+		if math.IsNaN(pct) || math.IsInf(pct, 0) || pct > 100.0 {
+			return 100 + step
+		}
 		// Round up to nearest bucket step so feasibility is strictly conservative
 		return int(math.Ceil(pct/float64(step))) * step
 	}
